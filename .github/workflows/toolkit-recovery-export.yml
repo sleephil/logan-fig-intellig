@@ -1,0 +1,470 @@
+name: Toolkit recovery export
+
+on:
+  push:
+    branches: [recovery-export-20261213]
+  workflow_dispatch:
+  schedule:
+    - cron: '17 5 * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: toolkit-recovery-export-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  export:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Export and restore-check all Git refs and release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_REPOSITORY: ${{ github.repository }}
+          GIT_TERMINAL_PROMPT: '0'
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          task_dir="${RUNNER_TEMP}/toolkit-recovery"
+          mkdir -p "${task_dir}/output"
+          cat > "${task_dir}/askpass.sh" <<'SH'
+          #!/bin/sh
+          case "$1" in
+            *Username*) printf '%s\n' 'x-access-token' ;;
+            *Password*) printf '%s\n' "$GH_TOKEN" ;;
+            *) exit 1 ;;
+          esac
+          SH
+          chmod 700 "${task_dir}/askpass.sh"
+          export GIT_ASKPASS="${task_dir}/askpass.sh"
+          cat > "${task_dir}/collect_git_repository.py" <<'PY'
+          #!/usr/bin/env python3
+          """Create and verify an independent, self-contained Git recovery bundle.
+          
+          Read-only against the source. Authentication must come from the caller's existing
+          Git credential mechanism, never a token in the URL or an argument. External
+          release assets and submodule repositories are inventoried, not silently claimed
+          as part of the parent repository. Git LFS contents are captured when required.
+          """
+          from __future__ import annotations
+          
+          import argparse
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import subprocess
+          import sys
+          import tarfile
+          import tempfile
+          from datetime import datetime, timezone
+          from urllib.parse import urlsplit
+          
+          
+          class CaptureError(RuntimeError):
+              pass
+          
+          
+          def utcnow():
+              return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+          
+          
+          def sha256(path):
+              digest = hashlib.sha256()
+              with Path(path).open("rb") as stream:
+                  for block in iter(lambda: stream.read(1024 * 1024), b""):
+                      digest.update(block)
+              return digest.hexdigest()
+          
+          
+          def write_json(path, value):
+              Path(path).write_text(json.dumps(value, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+          
+          
+          def run_git(args, *, cwd=None, input_data=None, timeout=600):
+              # Error output may contain a provider URL/token. Do not echo it into logs.
+              env = os.environ.copy()
+              env["GIT_TERMINAL_PROMPT"] = "0"
+              process = subprocess.run(["git", *args], cwd=cwd, input=input_data,
+                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                       timeout=timeout, env=env)
+              if process.returncode:
+                  raise CaptureError("Git operation failed: " + args[0] +
+                                     f" (exit {process.returncode}); inspect authenticated runner access.")
+              return process.stdout
+          
+          
+          def validate_source(source, allow_local=False):
+              parts = urlsplit(source)
+              if parts.scheme == "https":
+                  if parts.username or parts.password or parts.query or parts.fragment:
+                      raise CaptureError("Source URL must not contain credentials, query strings, or fragments.")
+                  if not parts.hostname or not parts.path:
+                      raise CaptureError("Source URL is incomplete.")
+                  return source
+              if allow_local and not parts.scheme and Path(source).is_dir():
+                  return str(Path(source).resolve())
+              raise CaptureError("Use a credential-free HTTPS source URL (or --allow-local for a local fixture).")
+          
+          
+          def refs_from_text(raw):
+              refs = {}
+              for line in raw.decode("utf-8").splitlines():
+                  oid, name = line.split(None, 1)
+                  if name.startswith("refs/") and not name.endswith("^{}"):
+                      refs[name] = oid
+              return refs
+          
+          
+          def remote_refs(source):
+              return refs_from_text(run_git(["ls-remote", "--refs", source]))
+          
+          
+          def mirror_refs(mirror):
+              return refs_from_text(run_git(["for-each-ref", "--format=%(objectname) %(refname)"], cwd=mirror))
+          
+          
+          def small_blobs(mirror):
+              objects = run_git(["rev-list", "--objects", "--all"], cwd=mirror).splitlines()
+              ids = sorted({line.split(b" ", 1)[0] for line in objects})
+              if not ids:
+                  return []
+              checked = run_git(["cat-file", "--batch-check=%(objectname) %(objecttype) %(objectsize)"],
+                                cwd=mirror, input_data=b"\n".join(ids) + b"\n")
+              selected = []
+              for line in checked.splitlines():
+                  oid, kind, size = line.split()
+                  if kind == b"blob" and int(size) <= 1024:
+                      selected.append(oid)
+              if not selected:
+                  return []
+              data = run_git(["cat-file", "--batch"], cwd=mirror,
+                             input_data=b"\n".join(selected) + b"\n")
+              result = []
+              position = 0
+              while position < len(data):
+                  end = data.index(b"\n", position)
+                  oid, kind, length = data[position:end].split()
+                  position = end + 1
+                  content = data[position:position + int(length)]
+                  position += int(length) + 1
+                  result.append((oid.decode("ascii"), content))
+              return result
+          
+          
+          def lfs_inventory(mirror):
+              records = {}
+              for git_oid, content in small_blobs(mirror):
+                  if not content.startswith(b"version https://git-lfs.github.com/spec/v1\n"):
+                      continue
+                  oid = re.search(rb"^oid sha256:([0-9a-f]{64})$", content, re.M)
+                  size = re.search(rb"^size ([0-9]+)$", content, re.M)
+                  if not oid or not size:
+                      raise CaptureError("An invalid LFS pointer is present; do not mark the archive complete.")
+                  key = oid.group(1).decode("ascii")
+                  record = records.setdefault(key, {"oid": key, "size": int(size.group(1)), "pointer_blobs": []})
+                  if record["size"] != int(size.group(1)):
+                      raise CaptureError("Conflicting sizes were found for one LFS object.")
+                  record["pointer_blobs"].append(git_oid)
+              return list(records.values())
+          
+          
+          def submodule_inventory(mirror):
+              # Inspect every unique historical tree, not only the current branch.
+              tree_ids = set(run_git(["log", "--all", "--format=%T"], cwd=mirror).splitlines())
+              found = {}
+              for tree in sorted(tree_ids):
+                  raw = run_git(["ls-tree", "-rz", tree.decode()], cwd=mirror)
+                  for entry in raw.split(b"\0"):
+                      if not entry:
+                          continue
+                      header, raw_path = entry.split(b"\t", 1)
+                      mode, kind, oid = header.split()
+                      if mode == b"160000":
+                          key = (raw_path.decode("utf-8", "surrogateescape"), oid.decode())
+                          found[key] = {"path": key[0], "commit": key[1]}
+              return sorted(found.values(), key=lambda row: (row["path"], row["commit"]))
+          
+          
+          def collect(source, destination, *, allow_local=False, capture_lfs=True):
+              source = validate_source(source, allow_local)
+              out = Path(destination).resolve()
+              out.mkdir(parents=True, exist_ok=True)
+              if any(out.iterdir()):
+                  raise CaptureError("Destination must be empty; never overwrite an earlier recovery archive.")
+              manifest = {"schema_version": 1, "started_at": utcnow(), "source_url": source,
+                          "status": "incomplete", "git_history_complete": False,
+                          "tracked_binary_files_included": False, "files": [], "gaps": []}
+              try:
+                  before = remote_refs(source)
+                  if not before:
+                      raise CaptureError("Repository is empty or no refs are readable; explicit empty-repository handling is required.")
+                  with tempfile.TemporaryDirectory(prefix="toolkit-git-recovery-") as scratch:
+                      mirror = Path(scratch) / "repository.git"
+                      run_git(["clone", "--mirror", "--", source, str(mirror)], timeout=1800)
+                      run_git(["fetch", "--prune", "--tags", "origin", "+refs/*:refs/*"], cwd=mirror, timeout=1800)
+                      refs = mirror_refs(mirror)
+                      after = remote_refs(source)
+                      if refs != before or refs != after:
+                          raise CaptureError("Source refs changed during capture; retry to capture one verified ref inventory.")
+                      head = run_git(["symbolic-ref", "HEAD"], cwd=mirror).decode().strip()
+                      write_json(out / "refs.json", {"default_head": head, "refs": refs,
+                                                    "observed_before": before, "observed_after": after})
+                      run_git(["fsck", "--full", "--strict"], cwd=mirror, timeout=1800)
+                      bundle = out / "repository.bundle"
+                      run_git(["bundle", "create", str(bundle), "--all"], cwd=mirror, timeout=1800)
+                      run_git(["bundle", "verify", str(bundle)], cwd=mirror, timeout=1800)
+                      restored = Path(scratch) / "restored.git"
+                      run_git(["clone", "--mirror", "--", str(bundle), str(restored)], timeout=1800)
+                      run_git(["fsck", "--full", "--strict"], cwd=restored, timeout=1800)
+                      if mirror_refs(restored) != refs:
+                          raise CaptureError("The independently restored bundle does not preserve all captured refs.")
+                      manifest["git_history_complete"] = True
+                      manifest["restored_bundle_verified"] = True
+                      manifest["ref_count"] = len(refs)
+                      manifest["branch_count"] = sum(ref.startswith("refs/heads/") for ref in refs)
+                      manifest["tag_count"] = sum(ref.startswith("refs/tags/") for ref in refs)
+                      lfs = lfs_inventory(mirror)
+                      manifest["lfs_object_count"] = len(lfs)
+                      if lfs:
+                          if not capture_lfs:
+                              raise CaptureError("LFS pointers exist but LFS content capture was disabled.")
+                          run_git(["lfs", "version"], cwd=mirror)
+                          run_git(["lfs", "fetch", "--all", "origin"], cwd=mirror, timeout=1800)
+                          with tarfile.open(out / "lfs-objects.tar.gz", "w:gz", format=tarfile.PAX_FORMAT) as archive:
+                              for record in lfs:
+                                  oid = record["oid"]
+                                  path = mirror / "lfs" / "objects" / oid[:2] / oid[2:4] / oid
+                                  if not path.is_file() or path.stat().st_size != record["size"] or sha256(path) != oid:
+                                      raise CaptureError("Required LFS object is missing or its SHA256/size is wrong.")
+                                  archive.add(path, arcname=f"objects/{oid[:2]}/{oid[2:4]}/{oid}", recursive=False)
+                          write_json(out / "lfs-manifest.json", {"objects": lfs})
+                      manifest["tracked_binary_files_included"] = True
+                      submodules = submodule_inventory(mirror)
+                      write_json(out / "submodules.json", {"gitlinks": submodules,
+                          "notice": "Each submodule repository must be captured separately; parent Git bundles preserve only gitlinks."})
+                      if submodules:
+                          manifest["gaps"].append("Submodule repositories require separate verified archives.")
+                      manifest["gaps"].append("GitHub releases/assets, Actions artifacts, issues, settings and secret values are separate resources, not Git objects.")
+                      manifest["status"] = "verified_git_bundle" if not submodules else "verified_git_bundle_with_submodule_gap"
+                      manifest["completed_at"] = utcnow()
+              except (CaptureError, OSError, subprocess.TimeoutExpired) as error:
+                  manifest["error_type"] = type(error).__name__
+                  # CaptureError messages contain only controlled text, never stderr.
+                  manifest["error"] = str(error) if isinstance(error, CaptureError) else "Local capture operation failed."
+                  write_json(out / "manifest.json", manifest)
+                  raise CaptureError(manifest["error"]) from error
+              for path in sorted(out.iterdir()):
+                  if path.is_file() and path.name != "manifest.json":
+                      manifest["files"].append({"path": path.name, "bytes": path.stat().st_size, "sha256": sha256(path)})
+              write_json(out / "manifest.json", manifest)
+              return manifest
+          
+          
+          def main():
+              parser = argparse.ArgumentParser(description=__doc__)
+              parser.add_argument("--source", required=True)
+              parser.add_argument("--output", required=True)
+              parser.add_argument("--allow-local", action="store_true", help="Only for isolated local fixture repositories.")
+              args = parser.parse_args()
+              try:
+                  result = collect(args.source, args.output, allow_local=args.allow_local)
+              except CaptureError as error:
+                  print(str(error), file=sys.stderr)
+                  return 1
+              print(json.dumps({key: result[key] for key in ("status", "ref_count", "branch_count", "tag_count", "lfs_object_count")}))
+              return 0
+          
+          
+          if __name__ == "__main__":
+              raise SystemExit(main())
+          PY
+          cat > "${task_dir}/collect_github_assets.py" <<'PY'
+          #!/usr/bin/env python3
+          """Export all accessible release metadata/assets with a scoped GitHub token.
+          
+          GH_TOKEN is read only at request time and never written into output. API requests
+          are restricted to api.github.com and redirected asset downloads drop auth before
+          leaving that host. The caller must separately capture the Git bundle.
+          """
+          from __future__ import annotations
+          
+          import argparse
+          from datetime import datetime, timezone
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+          
+          
+          class SafeRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, request, fp, code, message, headers, newurl):
+                  target = urllib.parse.urlsplit(newurl)
+                  if target.scheme != "https":
+                      raise ValueError("Asset redirect must use HTTPS.")
+                  redirected = super().redirect_request(request, fp, code, message, headers, newurl)
+                  if redirected is not None and target.hostname != "api.github.com":
+                      for key in ("Authorization", "authorization", "Cookie", "cookie"):
+                          redirected.remove_header(key)
+                  return redirected
+          
+          
+          def request(path, *, binary=False):
+              if not path.startswith("/repos/") or ".." in path:
+                  raise ValueError("Unexpected GitHub API path.")
+              token = os.environ.get("GH_TOKEN", "")
+              if not token:
+                  raise ValueError("GH_TOKEN is required in the caller environment.")
+              headers = {"Authorization": "Bearer " + token, "X-GitHub-Api-Version": "2022-11-28",
+                         "Accept": "application/octet-stream" if binary else "application/vnd.github+json",
+                         "User-Agent": "toolkit-recovery-export"}
+              opener = urllib.request.build_opener(SafeRedirect())
+              return opener.open(urllib.request.Request("https://api.github.com" + path, headers=headers), timeout=120)
+          
+          
+          def pages(path):
+              result = []
+              for page in range(1, 10001):
+                  with request(path + ("&" if "?" in path else "?") + f"per_page=100&page={page}") as response:
+                      rows = json.load(response)
+                  if not isinstance(rows, list):
+                      raise ValueError("Expected a paginated GitHub list.")
+                  result.extend(rows)
+                  if len(rows) < 100:
+                      return result
+              raise ValueError("GitHub pagination exceeded the explicit completeness limit.")
+          
+          
+          def write_json(path, value):
+              path.parent.mkdir(parents=True, exist_ok=True)
+              path.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+          
+          
+          def collect(repository, destination):
+              if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository):
+                  raise ValueError("Use an exact owner/repository identifier.")
+              out = Path(destination).resolve()
+              out.mkdir(parents=True, exist_ok=True)
+              if any(out.iterdir()):
+                  raise ValueError("Destination must be empty.")
+              manifest = {"schema_version": 1, "repository": repository, "status": "incomplete", "files": []}
+              try:
+                  with request(f"/repos/{repository}") as response:
+                      repository_metadata = json.load(response)
+                  write_json(out / "repository.json", repository_metadata)
+                  releases = pages(f"/repos/{repository}/releases")
+                  for release in releases:
+                      release_id = int(release["id"])
+                      assets = pages(f"/repos/{repository}/releases/{release_id}/assets")
+                      release["assets"] = assets
+                      for asset in assets:
+                          asset_id = int(asset["id"])
+                          filename = re.sub(r"[^A-Za-z0-9._-]", "_", str(asset["name"]))[:160] or "asset"
+                          target = out / "release-assets" / str(release_id) / f"{asset_id}-{filename}"
+                          target.parent.mkdir(parents=True, exist_ok=True)
+                          digest = hashlib.sha256()
+                          size = 0
+                          with request(f"/repos/{repository}/releases/assets/{asset_id}", binary=True) as response, target.open("xb") as stream:
+                              if "application/json" in response.headers.get("Content-Type", ""):
+                                  raise ValueError("GitHub returned metadata instead of release-asset bytes.")
+                              for chunk in iter(lambda: response.read(1024 * 1024), b""):
+                                  stream.write(chunk)
+                                  digest.update(chunk)
+                                  size += len(chunk)
+                          if size != int(asset["size"]):
+                              raise ValueError("Release asset size does not match its source metadata.")
+                          expected = asset.get("digest")
+                          if expected and expected.startswith("sha256:") and expected[7:] != digest.hexdigest():
+                              raise ValueError("Release asset checksum does not match GitHub metadata.")
+                          asset["recovery_path"] = target.relative_to(out).as_posix()
+                          asset["recovery_sha256"] = digest.hexdigest()
+                  write_json(out / "releases.json", releases)
+                  manifest.update({"status": "verified_release_assets", "release_count": len(releases),
+                      "asset_count": sum(len(release["assets"]) for release in releases),
+                      "captured_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+                      "separate_resources": ["GitHub Actions artifacts/logs", "issues and discussions", "repository/organization secret values", "branch protection and organization settings"]})
+                  for path in sorted(out.rglob("*")):
+                      if path.is_file() and path.name != "manifest.json":
+                          digest = hashlib.sha256()
+                          with path.open("rb") as stream:
+                              for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                                  digest.update(chunk)
+                          manifest["files"].append({"path": path.relative_to(out).as_posix(), "bytes": path.stat().st_size, "sha256": digest.hexdigest()})
+              except Exception:
+                  manifest["error"] = "Release export failed; no completeness claim is valid. Token/HTTP response values are intentionally omitted."
+                  write_json(out / "manifest.json", manifest)
+                  raise
+              write_json(out / "manifest.json", manifest)
+              return manifest
+          
+          
+          def main():
+              parser = argparse.ArgumentParser(description=__doc__)
+              parser.add_argument("--repository", required=True)
+              parser.add_argument("--output", required=True)
+              args = parser.parse_args()
+              try:
+                  result = collect(args.repository, args.output)
+              except Exception as error:
+                  # Never echo HTTP errors containing a signed temporary URL.
+                  raise SystemExit("GitHub asset export failed: " + type(error).__name__)
+              print(json.dumps({key: result[key] for key in ("status", "release_count", "asset_count")}))
+          
+          
+          if __name__ == "__main__":
+              main()
+          PY
+          python "${task_dir}/collect_git_repository.py" --source "https://github.com/${SOURCE_REPOSITORY}.git" --output "${task_dir}/output/git"
+          python "${task_dir}/collect_github_assets.py" --repository "${SOURCE_REPOSITORY}" --output "${task_dir}/output/github"
+          python - <<'PY'
+          from pathlib import Path
+          import hashlib, json, os
+          from datetime import datetime, timezone
+          root=Path(os.environ['RUNNER_TEMP'])/'toolkit-recovery'/'output'
+          git=json.loads((root/'git'/'manifest.json').read_text())
+          assets=json.loads((root/'github'/'manifest.json').read_text())
+          assert git['git_history_complete'] and git['restored_bundle_verified']
+          assert assets['status']=='verified_release_assets'
+          gaps=['Runtime configuration, databases, storage objects and credentials are separate captures.',
+                'GitHub Actions artifacts/logs, issues/discussions and access-control settings are not included.']
+          submodules=json.loads((root/'git'/'submodules.json').read_text())['gitlinks']
+          if submodules:
+              gaps.append('Submodule repositories require separate verified bundles for every recorded gitlink.')
+          files=[]
+          for path in sorted(root.rglob('*')):
+              if path.is_file():
+                  digest=hashlib.sha256()
+                  with path.open('rb') as stream:
+                      for chunk in iter(lambda:stream.read(1024*1024),b''):
+                          digest.update(chunk)
+                  files.append({'path':path.relative_to(root).as_posix(),'bytes':path.stat().st_size,'sha256':digest.hexdigest()})
+          result={'schema_version':1,'status':'verified_repository_export',
+                  'repository':os.environ['SOURCE_REPOSITORY'],
+                  'captured_at':datetime.now(timezone.utc).isoformat().replace('+00:00','Z'),
+                  'github_run_id':os.environ['GITHUB_RUN_ID'],'github_run_attempt':os.environ['GITHUB_RUN_ATTEMPT'],
+                  'git_ref_count':git['ref_count'],'git_lfs_object_count':git['lfs_object_count'],
+                  'release_asset_count':assets['asset_count'],'submodule_gitlinks':submodules,
+                  'separate_resource_gaps':gaps,'files':files}
+          (root/'coverage.json').write_text(json.dumps(result,indent=2,sort_keys=True)+'\n')
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as summary:
+              summary.write('Verified repository export: all captured Git refs/history/tracked binaries, LFS objects if present, and release assets.\n\n')
+              summary.write('This artifact still needs its independent SharePoint transfer and checksum readback.\n\n')
+              summary.write('\n'.join('- '+gap for gap in gaps)+'\n')
+          PY
+      - name: Retain verified export or diagnostic partial capture
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ${{ github.event.repository.name }}-recovery-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/toolkit-recovery/output/
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
