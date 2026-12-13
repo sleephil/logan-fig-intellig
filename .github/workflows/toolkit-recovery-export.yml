@@ -2,13 +2,15 @@ name: Toolkit recovery export
 
 on:
   push:
-    branches: [recovery-export-20261213]
+    branches: [main]
+    paths: [.github/workflows/toolkit-recovery-export.yml]
   workflow_dispatch:
   schedule:
     - cron: '17 5 * * *'
 
 permissions:
   contents: read
+  id-token: write
 
 concurrency:
   group: toolkit-recovery-export-${{ github.repository }}
@@ -437,7 +439,7 @@ jobs:
                 'GitHub Actions artifacts/logs, issues/discussions and access-control settings are not included.']
           submodules=json.loads((root/'git'/'submodules.json').read_text())['gitlinks']
           if submodules:
-              gaps.append('Submodule repositories require separate verified bundles for every recorded gitlink.')
+              raise SystemExit('SOURCE_CAPTURE_INCOMPLETE: submodule repositories require separate verified bundles.')
           files=[]
           for path in sorted(root.rglob('*')):
               if path.is_file():
@@ -456,9 +458,395 @@ jobs:
           (root/'coverage.json').write_text(json.dumps(result,indent=2,sort_keys=True)+'\n')
           with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as summary:
               summary.write('Verified repository export: all captured Git refs/history/tracked binaries, LFS objects if present, and release assets.\n\n')
-              summary.write('This artifact still needs its independent SharePoint transfer and checksum readback.\n\n')
+              summary.write('Repository capture verified; the following delivery step must also succeed for offsite recovery.\n\n')
               summary.write('\n'.join('- '+gap for gap in gaps)+'\n')
           PY
+      - name: Install archive encryption
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install --no-install-recommends -y age
+      - name: Encrypt and deliver source backup to SharePoint using GitHub identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          task_dir="${RUNNER_TEMP}/toolkit-recovery"
+          cat > "${task_dir}/upload_source_recovery.py" <<'PY'
+          #!/usr/bin/env python3
+          """Encrypt a verified repository capture and deliver it to the fixed recovery broker.
+          
+          Authentication uses a short-lived GitHub Actions OIDC identity. No Microsoft
+          credential, broker shared secret, private age identity, or signed upload URL is
+          stored in the source export, the receipt, or logs. All network redirects fail
+          closed. Only encrypted bytes go to Microsoft's preauthenticated upload session.
+          """
+          from __future__ import annotations
+          
+          import argparse
+          from datetime import datetime, timezone
+          import hashlib
+          import json
+          import os
+          from pathlib import Path, PurePosixPath
+          import re
+          import secrets
+          import stat
+          import subprocess
+          import tarfile
+          import time
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+          
+          
+          BROKER_URL = "https://toolkit-recovery-broker-production.up.railway.app"
+          AUDIENCE = "logan-toolkit-recovery"
+          RECIPIENT = "age1tu250u0am04zmlq6z6wns8eweeex9drsvuanczer778k2k2qkfdqe04n3t"
+          OWNER_ID = "333140678"
+          REPOSITORIES = {
+              "sleephil/Logan-Active-tax": ("1402252728", "toolkit-source-tax"),
+              "sleephil/logan-fig-intellig": ("1456777234", "toolkit-source-fig"),
+              "sleephil/logan-capital-site": ("1389863047", "toolkit-source-site"),
+              "sleephil/logan-transition-analyzer": ("1384419916", "toolkit-source-transition"),
+          }
+          CHUNK_SIZE = 10 * 1024 * 1024  # 32 x 320 KiB; final fragment may be shorter.
+          MAX_BYTES = 64 * 1024 * 1024 * 1024
+          AGE_HEADER = b"age-encryption.org/v1\n"
+          
+          
+          class RecoveryError(RuntimeError):
+              """Messages are controlled codes; never include URLs, tokens or provider bodies."""
+          
+          
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  return None
+          
+          
+          def digest_file(path):
+              result = hashlib.sha256()
+              with Path(path).open("rb") as stream:
+                  for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                      result.update(chunk)
+              return result.hexdigest()
+          
+          
+          def checked_url(value, *, kind):
+              if not isinstance(value, str):
+                  raise RecoveryError("INVALID_URL")
+              try:
+                  u = urllib.parse.urlsplit(value)
+                  host = u.hostname or ""
+                  invalid = u.scheme != "https" or u.username or u.password or u.port or u.fragment
+              except ValueError:
+                  raise RecoveryError("INVALID_URL") from None
+              if invalid:
+                  raise RecoveryError("INVALID_URL")
+              if kind == "broker":
+                  if (value.rstrip("/") != BROKER_URL or u.path not in ("", "/") or u.query
+                          or not host.endswith(".up.railway.app")):
+                      raise RecoveryError("INVALID_BROKER_URL")
+              elif kind == "oidc":
+                  if not host.endswith(".actions.githubusercontent.com"):
+                      raise RecoveryError("INVALID_OIDC_URL")
+              elif kind == "upload":
+                  if not any(host.endswith(suffix) for suffix in (".sharepoint.com", ".1drv.com", ".1drv.ms")):
+                      raise RecoveryError("INVALID_UPLOAD_URL")
+              else:
+                  raise RecoveryError("INVALID_URL_KIND")
+              return value
+          
+          
+          def request_json(method, url, *, headers=None, payload=None, body=None, timeout=120):
+              if payload is not None:
+                  if body is not None:
+                      raise RecoveryError("INVALID_REQUEST")
+                  body = json.dumps(payload, separators=(",", ":")).encode()
+                  headers = {**(headers or {}), "Content-Type": "application/json"}
+              request = urllib.request.Request(url, data=body, headers=headers or {}, method=method)
+              opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+              try:
+                  response = opener.open(request, timeout=timeout)
+              except urllib.error.HTTPError as error:
+                  status = error.code
+                  error.close()
+                  return status, {}
+              except Exception:
+                  raise RecoveryError("NETWORK_REQUEST_FAILED") from None
+              try:
+                  raw = response.read(256001)
+                  if len(raw) > 256000:
+                      raise RecoveryError("RESPONSE_TOO_LARGE")
+                  value = json.loads(raw)
+                  if not isinstance(value, dict):
+                      raise RecoveryError("INVALID_JSON_RESPONSE")
+                  return response.status, value
+              except (ValueError, UnicodeError):
+                  raise RecoveryError("INVALID_JSON_RESPONSE") from None
+              finally:
+                  response.close()
+          
+          
+          def get_oidc(env, request=request_json):
+              url = checked_url(env.get("ACTIONS_ID_TOKEN_REQUEST_URL"), kind="oidc")
+              token = env.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "")
+              if not token or len(token) > 32768 or re.search(r"\s", token):
+                  raise RecoveryError("OIDC_REQUEST_TOKEN_MISSING")
+              u = urllib.parse.urlsplit(url)
+              query = [(k, v) for k, v in urllib.parse.parse_qsl(u.query, keep_blank_values=True) if k != "audience"]
+              query.append(("audience", AUDIENCE))
+              target = urllib.parse.urlunsplit(u._replace(query=urllib.parse.urlencode(query)))
+              status, value = request("GET", target, headers={"Authorization": "Bearer " + token})
+              jwt = value.get("value")
+              if status != 200 or not isinstance(jwt, str) or not re.fullmatch(r"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+", jwt):
+                  raise RecoveryError("OIDC_IDENTITY_UNAVAILABLE")
+              return jwt
+          
+          
+          class Broker:
+              def __init__(self, env, *, request=request_json, sleeper=time.sleep):
+                  self.base = checked_url(BROKER_URL, kind="broker")
+                  self.env, self.request, self.sleep = env, request, sleeper
+          
+              def call(self, path, payload):
+                  if path not in ("/upload-session", "/verify"):
+                      raise RecoveryError("INVALID_BROKER_PATH")
+                  for attempt in range(6):
+                      try:
+                          jwt = get_oidc(self.env, self.request)
+                          status, value = self.request("POST", self.base + path,
+                              headers={"Authorization": "Bearer " + jwt}, payload=payload, timeout=600)
+                      except RecoveryError:
+                          if attempt == 5:
+                              raise
+                      else:
+                          if status in (200, 201):
+                              return value
+                          if status not in (429, 502, 503, 504):
+                              raise RecoveryError("BROKER_HTTP_" + str(status))
+                          if attempt == 5:
+                              raise RecoveryError("BROKER_RETRIES_EXHAUSTED")
+                      self.sleep(min(2 ** attempt, 15))
+                  raise RecoveryError("BROKER_RETRIES_EXHAUSTED")
+          
+              def transfer_request(self, method, url, **kwargs):
+                  checked_url(url, kind="upload")
+                  if any(k.lower() == "authorization" for k in kwargs.get("headers", {})):
+                      raise RecoveryError("BEARER_ON_TRANSFER_FORBIDDEN")
+                  for attempt in range(5):
+                      try:
+                          status, value = self.request(method, url, **kwargs)
+                      except RecoveryError:
+                          if attempt == 4:
+                              raise
+                      else:
+                          if status in (200, 201, 202, 416):
+                              return status, value
+                          if status not in (429, 500, 502, 503, 504):
+                              raise RecoveryError("UPLOAD_HTTP_" + str(status))
+                          if attempt == 4:
+                              raise RecoveryError("UPLOAD_RETRIES_EXHAUSTED")
+                      self.sleep(min(2 ** attempt, 10))
+                  raise RecoveryError("UPLOAD_RETRIES_EXHAUSTED")
+          
+              def upload(self, path, scope):
+                  size = path.stat().st_size
+                  if size < 1 or size > MAX_BYTES:
+                      raise RecoveryError("INVALID_ARCHIVE_SIZE")
+                  with path.open("rb") as stream:
+                      if stream.read(len(AGE_HEADER)) != AGE_HEADER:
+                          raise RecoveryError("UNENCRYPTED_ARCHIVE_FORBIDDEN")
+                  payload = {"filename": path.name, "bytes": size, "sha256": digest_file(path),
+                             "scope": scope, "coverage_scope": "source-code"}
+                  session = self.call("/upload-session", payload)
+                  if any(session.get(key) != value for key, value in payload.items()):
+                      raise RecoveryError("UPLOAD_SESSION_IDENTITY_MISMATCH")
+                  url = checked_url(session.get("upload_url"), kind="upload")
+                  offset, finished = 0, None
+                  with path.open("rb") as stream:
+                      for _ in range((size + CHUNK_SIZE - 1) // CHUNK_SIZE + 10):
+                          stream.seek(offset)
+                          chunk = stream.read(min(CHUNK_SIZE, size - offset))
+                          if not chunk:
+                              break
+                          status, value = self.transfer_request("PUT", url, body=chunk,
+                              headers={"Content-Length": str(len(chunk)), "Content-Type": "application/octet-stream",
+                                       "Content-Range": f"bytes {offset}-{offset + len(chunk) - 1}/{size}"})
+                          if status in (200, 201):
+                              if offset + len(chunk) != size or value.get("name") != path.name or value.get("size") != size:
+                                  raise RecoveryError("UPLOAD_COMMIT_MISMATCH")
+                              finished = value
+                              break
+                          if status == 416:
+                              status, value = self.transfer_request("GET", url)
+                              if status != 200:
+                                  raise RecoveryError("UPLOAD_RESUME_FAILED")
+                          ranges = value.get("nextExpectedRanges")
+                          if (not isinstance(ranges, list) or len(ranges) != 1
+                                  or not re.fullmatch(r"\d+-\d*", str(ranges[0]))):
+                              raise RecoveryError("UPLOAD_PROGRESS_INVALID")
+                          next_offset = int(ranges[0].split("-", 1)[0])
+                          if next_offset < 0 or next_offset >= size or next_offset % 327680:
+                              raise RecoveryError("UPLOAD_PROGRESS_INVALID")
+                          offset = next_offset
+                  if not finished or not re.fullmatch(r"[A-Za-z0-9_!-]{10,200}", str(finished.get("id", ""))):
+                      raise RecoveryError("UPLOAD_NOT_COMMITTED")
+                  identity = {**payload, "item_id": finished["id"]}
+                  result = self.call("/verify", identity)
+                  if (any(result.get(key) != value for key, value in identity.items())
+                          or result.get("verified") is not True or result.get("receipt_readback_verified") is not True
+                          or not re.fullmatch(r"[A-Za-z0-9_!-]{10,200}", str(result.get("receipt_item_id", "")))):
+                      raise RecoveryError("ARCHIVE_OR_RECEIPT_VERIFICATION_FAILED")
+                  return {**identity, "verified": True, "receipt_readback_verified": True,
+                          "receipt_item_id": result["receipt_item_id"]}
+          
+          
+          def prepare_manifest(root, repository):
+              if repository not in REPOSITORIES:
+                  raise RecoveryError("REPOSITORY_NOT_ALLOWED")
+              if (root / "manifest.json").exists():
+                  raise RecoveryError("MANIFEST_ALREADY_EXISTS")
+              try:
+                  coverage = json.loads((root / "coverage.json").read_text())
+                  git = json.loads((root / "git" / "manifest.json").read_text())
+                  releases = json.loads((root / "github" / "manifest.json").read_text())
+                  submodules = json.loads((root / "git" / "submodules.json").read_text())["gitlinks"]
+              except (OSError, ValueError, KeyError):
+                  raise RecoveryError("SOURCE_MANIFEST_UNREADABLE") from None
+              if (coverage.get("status") != "verified_repository_export" or coverage.get("repository") != repository
+                      or git.get("status") != "verified_git_bundle" or git.get("git_history_complete") is not True
+                      or git.get("restored_bundle_verified") is not True or git.get("tracked_binary_files_included") is not True
+                      or releases.get("status") != "verified_release_assets" or submodules != []
+                      or coverage.get("submodule_gitlinks") != []):
+                  raise RecoveryError("SOURCE_CAPTURE_INCOMPLETE")
+              expected = {"coverage.json"}
+              for row in coverage.get("files", []):
+                  name = row.get("path")
+                  p = PurePosixPath(name) if isinstance(name, str) else None
+                  if (p is None or p.is_absolute() or ".." in p.parts or "\\" in name or not p.parts
+                          or name != p.as_posix() or name in expected):
+                      raise RecoveryError("UNSAFE_MANIFEST_PATH")
+                  expected.add(name)
+                  item = root.joinpath(*p.parts)
+                  if item.is_symlink() or not item.is_file() or item.stat().st_size != row.get("bytes") or digest_file(item) != row.get("sha256"):
+                      raise RecoveryError("SOURCE_CHECKSUM_MISMATCH")
+              files = []
+              for path in sorted(root.rglob("*")):
+                  mode = path.lstat().st_mode
+                  if stat.S_ISLNK(mode) or not (stat.S_ISREG(mode) or stat.S_ISDIR(mode)):
+                      raise RecoveryError("UNSAFE_SOURCE_FILE")
+                  if path.is_file():
+                      files.append({"path": path.relative_to(root).as_posix(), "size_bytes": path.stat().st_size,
+                                    "sha256": digest_file(path)})
+              if {row["path"] for row in files} != expected or len(files) < 4:
+                  raise RecoveryError("SOURCE_INVENTORY_MISMATCH")
+              manifest = {"schema_version": 1, "scope": REPOSITORIES[repository][1], "coverage_scope": "source-code",
+                          "repository": repository, "repository_id": REPOSITORIES[repository][0],
+                          "created_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+                          "complete": True, "complete_system": False,
+                          "exclusions": coverage.get("separate_resource_gaps", []), "files": files,
+                          "plaintext_bytes": sum(row["size_bytes"] for row in files),
+                          "encryption": {"format": "age v1", "private_identity_stored_in_package": False}}
+              with (root / "manifest.json").open("x", encoding="utf-8") as stream:
+                  json.dump(manifest, stream, indent=2, sort_keys=True)
+                  stream.write("\n")
+              return manifest
+          
+          
+          def encrypt_capture(root, output):
+              process = None
+              created = False
+              try:
+                  descriptor = os.open(output, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                  created = True
+                  with os.fdopen(descriptor, "wb") as target:
+                      # Keep tokens out of the child process; age needs only its binary path.
+                      env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+                      process = subprocess.Popen(["age", "--encrypt", "--recipient", RECIPIENT], stdin=subprocess.PIPE,
+                                                 stdout=target, stderr=subprocess.DEVNULL, env=env)
+                      with tarfile.open(fileobj=process.stdin, mode="w|gz", format=tarfile.PAX_FORMAT) as archive:
+                          for path in sorted(root.rglob("*")):
+                              if path.is_symlink() or not (path.is_file() or path.is_dir()):
+                                  raise RecoveryError("UNSAFE_SOURCE_FILE")
+                              if path.is_file():
+                                  entry = archive.gettarinfo(str(path), arcname=path.relative_to(root).as_posix())
+                                  entry.uid = entry.gid = 0
+                                  entry.uname = entry.gname = ""
+                                  entry.mode = 0o600
+                                  with path.open("rb") as source:
+                                      archive.addfile(entry, source)
+                      process.stdin.close()
+                      if process.wait(timeout=1800):
+                          raise RecoveryError("AGE_ENCRYPTION_FAILED")
+                  if output.stat().st_size > MAX_BYTES:
+                      raise RecoveryError("ENCRYPTED_ARCHIVE_TOO_LARGE")
+                  with output.open("rb") as stream:
+                      if stream.read(len(AGE_HEADER)) != AGE_HEADER:
+                          raise RecoveryError("AGE_ENCRYPTION_INVALID")
+              except Exception:
+                  if process is not None and process.poll() is None:
+                      process.kill()
+                      process.wait(timeout=10)
+                  if created:
+                      output.unlink(missing_ok=True)
+                  raise RecoveryError("AGE_ENCRYPTION_FAILED") from None
+          
+          
+          def main():
+              parser = argparse.ArgumentParser(description=__doc__)
+              parser.add_argument("--input", required=True, type=Path)
+              parser.add_argument("--output", required=True, type=Path)
+              args = parser.parse_args()
+              os.umask(0o077)
+              env = os.environ
+              repository = env.get("GITHUB_REPOSITORY", "")
+              if (repository not in REPOSITORIES or env.get("GITHUB_REPOSITORY_ID") != REPOSITORIES[repository][0]
+                      or env.get("GITHUB_REPOSITORY_OWNER_ID") != OWNER_ID or env.get("GITHUB_REF") != "refs/heads/main"
+                      or env.get("GITHUB_EVENT_NAME") not in ("schedule", "workflow_dispatch", "push")):
+                  raise RecoveryError("GITHUB_WORKFLOW_IDENTITY_MISMATCH")
+              scope = REPOSITORIES[repository][1]
+              broker = Broker(env)
+              root = args.input.resolve()
+              target_root = args.output.resolve()
+              if target_root == root or root in target_root.parents:
+                  raise RecoveryError("OUTPUT_MUST_BE_OUTSIDE_CAPTURE")
+              prepare_manifest(root, repository)
+              args.output.mkdir(parents=True, exist_ok=True, mode=0o700)
+              filename = scope + "-" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + secrets.token_hex(6) + ".tar.age"
+              archive = args.output / filename
+              encrypt_capture(root, archive)
+              receipt = broker.upload(archive, scope)
+              with (args.output / (filename + ".verified.json")).open("x", encoding="utf-8") as stream:
+                  json.dump(receipt, stream, indent=2, sort_keys=True)
+                  stream.write("\n")
+              summary = env.get("GITHUB_STEP_SUMMARY")
+              if summary:
+                  with open(summary, "a", encoding="utf-8") as stream:
+                      stream.write("\nEncrypted source backup saved to SharePoint and independently read back.\n\n")
+                      stream.write(f"- Scope: `{scope}`\n- File: `{filename}`\n- SHA-256: `{receipt['sha256']}`\n")
+                      stream.write("- Archive and committed verification receipt both passed readback.\n")
+                      stream.write("- Coverage is source code; database/runtime recovery has separate receipts.\n")
+              print(json.dumps(receipt, sort_keys=True))
+          
+          
+          if __name__ == "__main__":
+              try:
+                  main()
+              except RecoveryError as error:
+                  raise SystemExit(str(error)) from None
+              except Exception:
+                  raise SystemExit("SOURCE_RECOVERY_DELIVERY_FAILED") from None
+          PY
+          python "${task_dir}/upload_source_recovery.py" --input "${task_dir}/output" --output "${task_dir}/delivered"
+      - name: Retain encrypted recovery copy and delivery receipt
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ${{ github.event.repository.name }}-offsite-receipt-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/toolkit-recovery/delivered/
+          if-no-files-found: warn
+          retention-days: 30
+          compression-level: 0
       - name: Retain verified export or diagnostic partial capture
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
